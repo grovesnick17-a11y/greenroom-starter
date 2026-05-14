@@ -5,14 +5,21 @@ import {
   FileWarning,
   ArrowRight,
   Check,
+  CheckCircle2,
+  ChevronRight,
   AlertTriangle,
   Mail,
   Pencil,
   XCircle,
   Wallet,
   TrendingUp,
+  ShieldCheck,
+  ShieldAlert,
+  Receipt,
+  Database,
+  FileText,
 } from "lucide-react";
-import { getShowById } from "@/lib/queries";
+import { getShowById, getAgentRecoupHistory } from "@/lib/queries";
 import {
   Card,
   CardContent,
@@ -23,11 +30,12 @@ import {
 } from "@/components/ui/card";
 import { StatusBadge, DealTypeBadge, PlainBadge } from "@/components/ui/badge";
 import { calculateSettlement } from "@/lib/dealMath";
+import { analyzeTrust, type RiskFlag } from "@/lib/trustCheck";
 import {
   formatMoney,
   formatShowDateFull,
 } from "@/lib/format";
-import type { Settlement, Recoup } from "@/db/schema";
+import type { Deal, Expense, Settlement, Recoup, TicketSale } from "@/db/schema";
 import { Logomark } from "@/components/brand/logo";
 
 const RECOUP_LABELS: Record<Recoup["category"], string> = {
@@ -78,6 +86,33 @@ export default async function SettlePage({
   const isDisputed = settlement?.status === "disputed" || settlement?.status === "revised" || !!settlement?.disputedAt;
   const disputedRecoupValue = disputedRecoups.reduce((s, r) => s + r.amount, 0);
 
+  let agentRecoupHistory: Awaited<
+    ReturnType<typeof getAgentRecoupHistory>
+  > = [];
+  try {
+    if (data.agent?.id) {
+      agentRecoupHistory = await getAgentRecoupHistory(data.agent.id, show.id);
+    }
+  } catch {
+    agentRecoupHistory = [];
+  }
+
+  let trustFlags: RiskFlag[] = [];
+  let analyzerOk = true;
+  try {
+    trustFlags = analyzeTrust({
+      deal,
+      expenses,
+      settlement: settlement ?? null,
+      recoups,
+      agent: data.agent ?? null,
+      agentRecoupHistory,
+    });
+  } catch {
+    trustFlags = [];
+    analyzerOk = false;
+  }
+
   return (
     <div className={`px-12 py-10 max-w-7xl ${isDisputed ? "bg-gradient-to-b from-rose-50/30 via-canvas to-canvas" : ""}`}>
       <BackLink showId={show.id} />
@@ -127,6 +162,8 @@ export default async function SettlePage({
       )}
 
       <div className="space-y-6 mt-6">
+        <TrustCheckPanel flags={trustFlags} analyzerOk={analyzerOk} />
+
         {!calc.supported ? (
           <UnsupportedDeal
             dealType={calc.dealType}
@@ -141,6 +178,14 @@ export default async function SettlePage({
         ) : (
           <SupportedSettlement calc={calc} existingSettlement={settlement} />
         )}
+
+        <ShowYourWork
+          deal={deal}
+          ticketSales={ticketSales}
+          expenses={expenses}
+          recoups={recoups}
+          calcSupported={calc.supported}
+        />
 
         {recoups.length > 0 && <RecoupsSection recoups={recoups} />}
 
@@ -711,6 +756,626 @@ function Row({
       </div>
       <div className="text-[13.5px] text-ink-900 font-mono tabular">
         {value}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Settlement Trust Check ----------------
+
+// Severity → visual treatment. Color is signal, never decoration.
+// "bar" is the 4px left-edge stripe on each FlagRow; "chip" is the small label.
+const SEVERITY_STYLE: Record<
+  RiskFlag["severity"],
+  {
+    bar: string;
+    chip: string;
+    chipLabel: string;
+    cardAccent: "rose" | "amber" | "sky";
+  }
+> = {
+  high: {
+    bar: "bg-rose-700",
+    chip: "bg-rose-50 text-rose-800 ring-rose-200/80",
+    chipLabel: "High",
+    cardAccent: "rose",
+  },
+  medium: {
+    bar: "bg-amber-700",
+    chip: "bg-amber-50 text-amber-800 ring-amber-200/80",
+    chipLabel: "Medium",
+    cardAccent: "amber",
+  },
+  low: {
+    bar: "bg-sky-700",
+    chip: "bg-sky-50 text-sky-800 ring-sky-200/80",
+    chipLabel: "Low",
+    cardAccent: "sky",
+  },
+};
+
+// One-glance header treatments. The bold statement is what the eye lands on.
+type HeaderTone = "rose" | "amber" | "sky" | "brand";
+const HEADER_TONES: Record<
+  HeaderTone,
+  { bg: string; border: string; heading: string; sub: string }
+> = {
+  rose: {
+    bg: "bg-rose-50",
+    border: "border-rose-200/80",
+    heading: "text-rose-900",
+    sub: "text-rose-800/80",
+  },
+  amber: {
+    bg: "bg-amber-50",
+    border: "border-amber-200/80",
+    heading: "text-amber-900",
+    sub: "text-amber-800/80",
+  },
+  sky: {
+    bg: "bg-sky-50",
+    border: "border-sky-200/80",
+    heading: "text-sky-900",
+    sub: "text-sky-800/80",
+  },
+  brand: {
+    bg: "bg-brand-50",
+    border: "border-brand-200/80",
+    heading: "text-brand-900",
+    sub: "text-brand-800/80",
+  },
+};
+
+const REVIEW_SUBHEAD =
+  "Checks this settlement for ambiguity, unresolved dispute signals, and missing proof before it is sent out.";
+
+function TrustCheckPanel({
+  flags,
+  analyzerOk,
+}: {
+  flags: RiskFlag[];
+  analyzerOk: boolean;
+}) {
+  if (!analyzerOk) {
+    return (
+      <Card>
+        <PanelHeaderTint
+          tone="amber"
+          icon={<ShieldAlert className="h-5 w-5" />}
+          heading="Settlement Review unavailable"
+          sub="The review couldn't run against this settlement. The numbers and statuses on the page are unaffected — run through it manually before sending."
+        />
+      </Card>
+    );
+  }
+
+  const counts = flags.reduce<Record<string, number>>((acc, f) => {
+    acc[f.severity] = (acc[f.severity] ?? 0) + 1;
+    return acc;
+  }, {});
+
+  if (flags.length === 0) {
+    return <CleanEmptyState />;
+  }
+
+  const tone: HeaderTone = counts.high
+    ? "rose"
+    : counts.medium
+      ? "amber"
+      : "sky";
+
+  const headline = counts.high
+    ? "Needs review before sign-off"
+    : counts.medium
+      ? "Worth a look before sign-off"
+      : "Minor items to check";
+
+  return (
+    <Card accent={SEVERITY_STYLE[flags[0].severity].cardAccent}>
+      <PanelHeaderTint
+        tone={tone}
+        icon={<ShieldAlert className="h-5 w-5" />}
+        heading={headline}
+        sub={REVIEW_SUBHEAD}
+        counts={counts}
+      />
+      <CardContent className="px-0 py-0 divide-y divide-ink-100/60">
+        {flags.map((flag) => (
+          <FlagRow key={flag.id} flag={flag} />
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+function PanelHeaderTint({
+  tone,
+  icon,
+  heading,
+  sub,
+  counts,
+}: {
+  tone: HeaderTone;
+  icon: React.ReactNode;
+  heading: string;
+  sub: string;
+  counts?: Record<string, number>;
+}) {
+  const t = HEADER_TONES[tone];
+  return (
+    <div className={`px-6 py-5 border-b ${t.bg} ${t.border}`}>
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <span className={`${t.heading} shrink-0 mt-0.5`}>{icon}</span>
+          <div className="min-w-0">
+            <h2
+              className={`font-display text-[24px] font-semibold leading-tight ${t.heading}`}
+              style={{ letterSpacing: "-0.02em" }}
+            >
+              {heading}
+            </h2>
+            <p
+              className={`text-[12.5px] mt-1.5 leading-relaxed ${t.sub} max-w-2xl`}
+            >
+              {sub}
+            </p>
+          </div>
+        </div>
+        {counts && (
+          <div className="flex items-center gap-1 shrink-0 mt-1">
+            {counts.high ? (
+              <SeverityCount n={counts.high} label="high" tone="rose" />
+            ) : null}
+            {counts.medium ? (
+              <SeverityCount n={counts.medium} label="medium" tone="amber" />
+            ) : null}
+            {counts.low ? (
+              <SeverityCount n={counts.low} label="low" tone="sky" />
+            ) : null}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SeverityCount({
+  n,
+  label,
+  tone,
+}: {
+  n: number;
+  label: string;
+  tone: "rose" | "amber" | "sky";
+}) {
+  const dot =
+    tone === "rose"
+      ? "bg-rose-700"
+      : tone === "amber"
+        ? "bg-amber-700"
+        : "bg-sky-700";
+  return (
+    <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded text-[10.5px] font-medium text-ink-700 bg-white/70">
+      <span className={`w-1.5 h-1.5 rounded-full ${dot}`} aria-hidden />
+      {n} {label}
+    </span>
+  );
+}
+
+function CleanEmptyState() {
+  return (
+    <Card>
+      <CardContent className="py-12 px-6 text-center">
+        <div className="inline-flex h-14 w-14 items-center justify-center rounded-full bg-brand-50 ring-1 ring-brand-200/80 mb-5">
+          <CheckCircle2 className="h-7 w-7 text-brand-700" />
+        </div>
+        <h2
+          className="font-display text-[26px] font-semibold text-ink-900 leading-tight"
+          style={{ letterSpacing: "-0.02em" }}
+        >
+          Looks clean.
+        </h2>
+        <p className="text-[13.5px] text-ink-600 mt-3 max-w-md mx-auto leading-relaxed">
+          No ambiguity or unresolved dispute signals detected. Walk in
+          confident.
+        </p>
+        <p className="text-[11.5px] text-ink-400 italic mt-6 max-w-md mx-auto leading-relaxed">
+          Settlement Review does not guarantee correctness. It surfaces
+          patterns from past disputes.
+        </p>
+      </CardContent>
+    </Card>
+  );
+}
+
+function FlagRow({ flag }: { flag: RiskFlag }) {
+  const style = SEVERITY_STYLE[flag.severity];
+  const evidenceCount = flag.evidence.length;
+
+  return (
+    <div className="relative pl-6 pr-6 py-6">
+      <span
+        className={`absolute left-0 top-0 bottom-0 w-1 ${style.bar}`}
+        aria-hidden
+      />
+
+      <div className="flex items-baseline gap-2 flex-wrap mb-3">
+        <h3 className="font-display text-[17px] font-semibold text-ink-900 leading-snug">
+          {flag.title}
+        </h3>
+        <span
+          className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium ring-1 ring-inset uppercase tracking-wide ${style.chip}`}
+        >
+          {style.chipLabel}
+        </span>
+      </div>
+
+      {/* Action-first callout: what Mariana needs to do, in a bordered box. */}
+      <div className="flex items-start gap-2.5 rounded-md border border-ink-200/80 bg-canvas-soft px-3.5 py-3 mb-3">
+        <ArrowRight className="h-4 w-4 mt-0.5 text-brand-700 shrink-0" />
+        <p className="text-[13.5px] text-ink-900 leading-relaxed font-medium">
+          {flag.recommendedAction}
+        </p>
+      </div>
+
+      <p className="text-[12.5px] text-ink-500 leading-relaxed max-w-3xl">
+        {flag.explanation}
+      </p>
+
+      {evidenceCount > 0 && (
+        <details className="group mt-3">
+          <summary className="cursor-pointer list-none inline-flex items-center gap-1 text-[11.5px] font-medium text-ink-500 hover:text-ink-800 transition-colors">
+            <ChevronRight className="h-3 w-3 transition-transform group-open:rotate-90" />
+            Why this fired ({evidenceCount} data point
+            {evidenceCount === 1 ? "" : "s"})
+          </summary>
+          <div className="mt-2.5 rounded-md bg-canvas-soft ring-1 ring-ink-200/60 px-3.5 py-3 space-y-2">
+            {flag.evidence.map((e, i) => (
+              <div
+                key={i}
+                className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-[11.5px] leading-snug"
+              >
+                <div className="text-ink-500 whitespace-nowrap">{e.label}</div>
+                <div className="text-ink-900 break-words">{e.value ?? ""}</div>
+                <div className="col-start-2 text-[10px] text-ink-400 font-mono">
+                  source: {e.source}
+                </div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
+// ---------------- Show Your Work ----------------
+
+function ShowYourWork({
+  deal,
+  ticketSales,
+  expenses,
+  recoups,
+  calcSupported,
+}: {
+  deal: Deal;
+  ticketSales: TicketSale[] | null | undefined;
+  expenses: Expense[] | null | undefined;
+  recoups: Recoup[] | null | undefined;
+  calcSupported: boolean;
+}) {
+  const safeTicketSales = Array.isArray(ticketSales) ? ticketSales : [];
+  const safeExpenses = Array.isArray(expenses) ? expenses : [];
+  const safeRecoups = Array.isArray(recoups) ? recoups : [];
+
+  const num = (x: unknown): number =>
+    typeof x === "number" && Number.isFinite(x) ? x : 0;
+
+  const gross = safeTicketSales.reduce((s, t) => s + num(t?.gross), 0);
+  const fees = safeTicketSales.reduce((s, t) => s + num(t?.fees), 0);
+  const ticketCount = safeTicketSales.reduce(
+    (s, t) => s + num(t?.qty),
+    0,
+  );
+
+  const expensesByCategory = new Map<
+    string,
+    { passed: number; absorbed: number; count: number }
+  >();
+  for (const e of safeExpenses) {
+    if (!e || typeof e !== "object") continue;
+    const cat = typeof e.category === "string" ? e.category : "other";
+    const cur = expensesByCategory.get(cat) ?? {
+      passed: 0,
+      absorbed: 0,
+      count: 0,
+    };
+    cur.count++;
+    if (e.absorbedByVenue) cur.absorbed += num(e.amount);
+    else cur.passed += num(e.amount);
+    expensesByCategory.set(cat, cur);
+  }
+
+  const totalPassed = Array.from(expensesByCategory.values()).reduce(
+    (s, v) => s + v.passed,
+    0,
+  );
+  const totalAbsorbed = Array.from(expensesByCategory.values()).reduce(
+    (s, v) => s + v.absorbed,
+    0,
+  );
+
+  const agreedRecoups = safeRecoups.filter((r) => r?.status === "agreed");
+  const disputedRecoups = safeRecoups.filter((r) => r?.status === "disputed");
+  const agreedRecoupTotal = agreedRecoups.reduce(
+    (s, r) => s + num(r?.amount),
+    0,
+  );
+  const disputedRecoupTotal = disputedRecoups.reduce(
+    (s, r) => s + num(r?.amount),
+    0,
+  );
+
+  return (
+    <Card>
+      <CardHeader>
+        <div>
+          <CardTitle>Show your work</CardTitle>
+          <p className="text-[12px] text-ink-500 italic mt-1 leading-relaxed">
+            Every number on this page, sourced.
+          </p>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-8">
+        <WorkSection
+          icon={Receipt}
+          label="Ticket sales"
+          source="From: POS at door close"
+          accent="sky"
+        >
+          <WorkLine
+            left="Gross box office"
+            right={formatMoney(gross)}
+            sub={`${ticketCount} tickets across ${safeTicketSales.length} captured snapshot${safeTicketSales.length === 1 ? "" : "s"}`}
+          />
+          <WorkLine
+            left="CC + platform fees"
+            right={`− ${formatMoney(fees)}`}
+            sub="Already deducted from net by the box-office system"
+          />
+          <WorkLine
+            left="Net box office"
+            right={formatMoney(gross - fees)}
+            bold
+          />
+        </WorkSection>
+
+        <WorkSection
+          icon={Database}
+          label="Expenses"
+          source={`From: ${safeExpenses.length} expense receipt${safeExpenses.length === 1 ? "" : "s"} logged`}
+          accent="stone"
+        >
+          {Array.from(expensesByCategory.entries()).map(([cat, v]) => (
+            <WorkLine
+              key={cat}
+              left={
+                <span className="capitalize">{cat.replace(/_/g, " ")}</span>
+              }
+              right={formatMoney(v.passed + v.absorbed)}
+              sub={
+                v.absorbed > 0
+                  ? `${v.count} line${v.count === 1 ? "" : "s"} · ${formatMoney(v.absorbed)} absorbed by venue`
+                  : `${v.count} line${v.count === 1 ? "" : "s"} · passed through`
+              }
+            />
+          ))}
+          {safeExpenses.length > 0 && (
+            <WorkLine
+              left="Pass-through total"
+              right={formatMoney(totalPassed)}
+              sub={
+                totalAbsorbed > 0
+                  ? `${formatMoney(totalAbsorbed)} absorbed by venue (off the statement)`
+                  : undefined
+              }
+              bold
+            />
+          )}
+          {safeExpenses.length === 0 && (
+            <div className="text-[12px] text-ink-400 italic">
+              No expenses logged yet.
+            </div>
+          )}
+        </WorkSection>
+
+        {safeRecoups.length > 0 && (
+          <WorkSection
+            icon={ShieldAlert}
+            label="Recoups"
+            source="From: deal-approved recoups"
+            accent="rose"
+          >
+            {safeRecoups.map((r) => (
+              <WorkLine
+                key={r?.id ?? Math.random().toString(36)}
+                left={r?.label ?? "(no label)"}
+                right={
+                  r?.status === "disputed"
+                    ? `(disputed) ${formatMoney(num(r?.amount))}`
+                    : r?.status === "withdrawn"
+                      ? `(withdrawn) ${formatMoney(num(r?.amount))}`
+                      : formatMoney(num(r?.amount))
+                }
+                sub={`category: ${(r?.category ?? "other").replace(/_/g, " ")} · status: ${r?.status ?? "unknown"}`}
+                muted={r?.status === "withdrawn"}
+                warn={r?.status === "disputed"}
+              />
+            ))}
+            <WorkLine
+              left="Agreed recoups"
+              right={formatMoney(agreedRecoupTotal)}
+              bold
+            />
+            {disputedRecoupTotal > 0 && (
+              <WorkLine
+                left="Disputed (not yet applied)"
+                right={formatMoney(disputedRecoupTotal)}
+                warn
+              />
+            )}
+          </WorkSection>
+        )}
+
+        <WorkSection
+          icon={FileText}
+          label="Deal terms"
+          source="From: deal email and structured terms"
+          accent="amber"
+        >
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-3 pt-1">
+            <Field
+              label="Type"
+              mono
+              value={(deal.dealType ?? "—").replace(/_/g, " ")}
+            />
+            {deal.guaranteeAmount != null && (
+              <Field
+                label="Guarantee"
+                mono
+                value={formatMoney(deal.guaranteeAmount)}
+              />
+            )}
+            {deal.percentage != null && (
+              <Field
+                label={`Percentage${deal.percentageBasis ? ` (${deal.percentageBasis})` : ""}`}
+                mono
+                value={`${(deal.percentage * 100).toFixed(0)}%`}
+              />
+            )}
+            {deal.expenseCap != null && (
+              <Field
+                label="Expense cap"
+                mono
+                value={formatMoney(deal.expenseCap)}
+              />
+            )}
+            {deal.hospitalityCap != null && (
+              <Field
+                label="Hospitality cap"
+                mono
+                value={formatMoney(deal.hospitalityCap)}
+              />
+            )}
+          </div>
+          {deal.dealNotesFreetext && (
+            <div>
+              <div className="text-[10.5px] uppercase tracking-wide text-ink-500 mb-1.5">
+                Free-text deal notes
+                <span className="ml-2 font-mono normal-case tracking-normal text-ink-400">
+                  From: deal email
+                </span>
+              </div>
+              <div className="text-[12.5px] text-ink-800 bg-canvas-soft rounded-md p-3 ring-1 ring-ink-200/60 leading-relaxed">
+                {deal.dealNotesFreetext}
+              </div>
+            </div>
+          )}
+        </WorkSection>
+      </CardContent>
+    </Card>
+  );
+}
+
+function WorkSection({
+  icon: Icon,
+  label,
+  source,
+  accent,
+  children,
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  label: string;
+  source: string;
+  accent: "sky" | "stone" | "rose" | "amber";
+  children: React.ReactNode;
+}) {
+  // 2px coloured underline beneath each block header — helps the eye
+  // chunk the card into four readable sections without raising the
+  // visual volume of the section itself.
+  const accentBar =
+    accent === "sky"
+      ? "bg-sky-200"
+      : accent === "rose"
+        ? "bg-rose-200"
+        : accent === "amber"
+          ? "bg-amber-200"
+          : "bg-ink-200";
+
+  return (
+    <div>
+      <div className="flex items-baseline gap-2 mb-1">
+        <Icon className="h-3.5 w-3.5 text-ink-500 self-center" />
+        <span className="text-[12px] font-semibold uppercase tracking-wide text-ink-800">
+          {label}
+        </span>
+        <span className="text-[10.5px] text-ink-400 font-mono">{source}</span>
+      </div>
+      <div className={`h-[2px] ${accentBar} mb-2.5`} aria-hidden />
+      <div className="divide-y divide-ink-100/80">{children}</div>
+    </div>
+  );
+}
+
+function WorkLine({
+  left,
+  right,
+  sub,
+  bold,
+  muted,
+  warn,
+}: {
+  left: React.ReactNode;
+  right: React.ReactNode;
+  sub?: string;
+  bold?: boolean;
+  muted?: boolean;
+  warn?: boolean;
+}) {
+  // Disputed lines in Show Your Work pick up the same rose left-edge
+  // signal used by high-severity flags in the Settlement Review panel,
+  // so the eye spots them the same way in either card.
+  const containerClasses = warn
+    ? "relative pl-3 pr-0 py-2 border-l-2 border-rose-300 bg-rose-50/40 -ml-3"
+    : "py-2 px-0";
+  return (
+    <div
+      className={`flex items-baseline justify-between gap-4 ${containerClasses}`}
+    >
+      <div className="min-w-0">
+        <div
+          className={`text-[12.5px] ${bold ? "text-ink-900 font-semibold" : muted ? "text-ink-400" : warn ? "text-rose-800 font-medium" : "text-ink-700"}`}
+        >
+          {left}
+        </div>
+        {sub && (
+          <div className="text-[10.5px] text-ink-400 mt-0.5 leading-snug">
+            {sub}
+          </div>
+        )}
+      </div>
+      <div
+        className={`text-[12.5px] font-mono tabular shrink-0 ${
+          bold
+            ? "text-ink-900 font-semibold"
+            : warn
+              ? "text-rose-700 font-medium"
+              : muted
+                ? "text-ink-400 line-through"
+                : "text-ink-900"
+        }`}
+      >
+        {right}
       </div>
     </div>
   );

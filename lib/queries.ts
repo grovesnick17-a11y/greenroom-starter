@@ -102,6 +102,94 @@ export type ShowWithRelations = NonNullable<
   Awaited<ReturnType<typeof getShowById>>
 >;
 
+/**
+ * Disputed recoups from OTHER shows by the same agent's roster.
+ *
+ * Used by the Trust Check to surface cross-show patterns — e.g. "this agent
+ * has disputed marketing recoups three times before."
+ *
+ * Defensive: returns [] for any malformed input rather than throwing.
+ */
+export async function getAgentRecoupHistory(
+  agentId: string | null | undefined,
+  excludeShowId?: string,
+): Promise<
+  {
+    showDate: string;
+    artistName: string;
+    recoupCategory: Recoup["category"];
+    recoupLabel: string;
+    amount: number;
+  }[]
+> {
+  if (!agentId || typeof agentId !== "string") return [];
+
+  let rows: {
+    showId: string;
+    showDate: string;
+    artistName: string | null;
+    recoupsJson: string | null;
+  }[] = [];
+  try {
+    rows = await db
+      .select({
+        showId: shows.id,
+        showDate: shows.date,
+        artistName: artists.name,
+        recoupsJson: settlements.recoupsJson,
+      })
+      .from(shows)
+      .innerJoin(artists, eq(shows.artistId, artists.id))
+      .innerJoin(settlements, eq(settlements.showId, shows.id))
+      .where(eq(artists.agentId, agentId))
+      .orderBy(desc(shows.date));
+  } catch {
+    return [];
+  }
+
+  const samples: {
+    showDate: string;
+    artistName: string;
+    recoupCategory: Recoup["category"];
+    recoupLabel: string;
+    amount: number;
+  }[] = [];
+
+  for (const r of rows) {
+    if (!r) continue;
+    if (excludeShowId && r.showId === excludeShowId) continue;
+    if (typeof r.recoupsJson !== "string" || r.recoupsJson.length === 0) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(r.recoupsJson);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed)) continue;
+    for (const rc of parsed) {
+      if (!rc || typeof rc !== "object") continue;
+      const item = rc as Partial<Recoup>;
+      if (item.status !== "disputed") continue;
+      const amount =
+        typeof item.amount === "number"
+          ? item.amount
+          : typeof item.amount === "string"
+            ? parseFloat(item.amount)
+            : NaN;
+      samples.push({
+        showDate: typeof r.showDate === "string" ? r.showDate : "",
+        artistName: r.artistName ?? "Unknown",
+        recoupCategory: (item.category ?? "other") as Recoup["category"],
+        recoupLabel: typeof item.label === "string" ? item.label : "",
+        amount: Number.isFinite(amount) ? amount : 0,
+      });
+    }
+  }
+  return samples;
+}
+
 /** All artists with show counts. */
 export async function getAllArtists() {
   return db
